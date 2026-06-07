@@ -1,0 +1,1109 @@
+================================================================================
+CLEANROOM SPECIFICATION: a2d3d — 2D to 3D Converter
+================================================================================
+Version: 0.1.0 (as implemented in Flutter/Dart reference codebase)
+Document purpose: Complete functional and behavioral specification sufficient
+to reimplement this application on any platform (e.g. TypeScript + Tauri + SQLite)
+without access to the original source code.
+Generated from reference implementation audit.
+================================================================================
+
+TABLE OF CONTENTS
+-----------------
+1.  Product summary
+2.  Glossary
+3.  High-level architecture
+4.  Application bootstrap and global behavior
+5.  Home screen (main workflow)
+6.  Image editing screen
+7.  Image upload
+8.  Conversion settings
+9.  Conversion pipeline (2D image → height map)
+10. Mesh generation and export (height map → STL/OBJ)
+11. Conversion result cache
+12. 3D preview (interactive viewer)
+13. Data models (complete)
+14. State machines
+15. Keyboard shortcuts (complete)
+16. User-visible strings (complete catalog)
+17. Platform differences (web vs desktop)
+18. Performance and threading requirements
+19. Known discrepancies / implementation notes for faithful ports
+20. Suggested SQLite schema (for Tauri rewrite — not in current app)
+21. Reference file inventory
+
+================================================================================
+1. PRODUCT SUMMARY
+================================================================================
+
+Name:           2D to 3D Converter (package name: a2d3d)
+Category:       Desktop-first utility (also runs on web with limitations)
+Core function:  Convert a single 2D raster image into a 3D printable relief
+                mesh (height-map / lithophane style), NOT photogrammetry or
+                AI scene reconstruction.
+
+Primary workflow:
+  1. User uploads a 2D image (PNG, JPG, BMP, TIFF).
+  2. User optionally edits the image (erase, add, fill, clear, external delete,
+     copy/paste stamp, dimension crosshair, sharpen cleanup).
+  3. User configures conversion settings (smoothing, base thickness, physical
+     dimensions, output format STL or OBJ).
+  4. App converts image luminance → height map → triangle mesh.
+  5. User previews mesh in interactive 3D view and saves to disk.
+
+Target users:   Makers / 3D printing (relief models, lithophanes, keychains).
+
+Units:          Millimeters (mm) for all physical dimensions.
+
+Coordinate systems:
+  - Image space: origin top-left, x right, y down, pixel indices integers.
+  - Mesh export space: x = width (left→right), y = height (top→down in image
+    maps to mesh Y), z = up (height). Bottom of model at z=0.
+  - 3D preview space: mesh centered at origin for display; different from export
+    coordinates but same topology.
+
+================================================================================
+2. GLOSSARY
+================================================================================
+
+Height map:     2D array heightMap[y][x] of doubles in mm. Zero = no geometry.
+                Indexed row-major by y then x.
+
+Relief / shape: Non-zero height map regions; corresponds to dark pixels in source
+                image after editing.
+
+Erased / empty: White/near-white pixels (luminance >= 0.95 in conversion, or
+                RGB white in editor) → height 0 → no mesh.
+
+Base thickness: Minimum structural height (mm) added to all non-erased pixels
+                before relief variation.
+
+Model depth:    Maximum additional relief height (mm) applied from darkest pixels
+                (maps to ConversionParams.modelDepth).
+
+Solid cell:     A grid cell (cx,cy) whose four corner height values are all > 0
+                (export mesh) or all > 0.01 (3D preview only — see §19).
+
+Watertight:     Every directed mesh edge appears exactly once (manifold check).
+
+LRU cache:      Least-recently-used cache of ConversionResult keyed by image hash
+                + conversion parameters (max 5 entries).
+
+================================================================================
+3. HIGH-LEVEL ARCHITECTURE
+================================================================================
+
+Layering (logical modules — map to services in any rewrite):
+
+  UI Layer
+    - HomeScreen          Main orchestrator, layout, shortcuts, state machine
+    - ImageEditingScreen  Full-screen modal editor route
+    - Widgets: ImageUploadSection, SettingsPanel, ConversionControls,
+      OutputSection, ThreeDPreview
+
+  Domain / Services
+    - ConversionService   Image bytes → height map (CPU-heavy, background thread)
+    - MeshExportService   Height map → triangles → STL/OBJ + validation + save
+    - ConversionCache     LRU memoization of ConversionResult
+    - ImageEditingController (optional extract) — NOTE: stamp, clear, sharpen,
+      and some flood logic live in ImageEditingScreen in reference
+
+  Data flow:
+    Upload → PNG bytes in memory
+    → ImageEditingScreen → edited PNG bytes + optional mm dimensions
+    → ConversionCache lookup
+    → ConversionService.convert → ConversionResult (heightMap + metadata)
+    → ThreeDPreview (read-only visualization)
+    → MeshExportService.saveModel → file on disk
+
+Dependency graph:
+    main → HomeScreen → [ConversionService, MeshExportService, ConversionCache,
+                         ImageUploadSection, SettingsPanel, ConversionControls,
+                         OutputSection, ImageEditingScreen]
+    OutputSection → ThreeDPreview → ConversionResult
+
+External libraries (reference):
+    - file_picker: native/web file open and save dialogs
+    - image (Dart): decode/encode PNG, pixel read/write, resize, crop
+    - Flutter Material 3 UI
+
+No network. No authentication. No database in reference (SQLite suggested in §20).
+
+================================================================================
+4. APPLICATION BOOTSTRAP AND GLOBAL BEHAVIOR
+================================================================================
+
+On startup:
+  1. Register global error handlers:
+       - UI framework errors → present to user.
+       - Uncaught async errors → mark handled so the app does not crash silently.
+  2. Show HomeScreen as root.
+
+Theme:
+  - Material Design 3
+  - Seed color: #6750A4
+  - Light and dark themes; follow system preference
+  - App window title: "2D to 3D Converter"
+  - Hide debug banner in production UI
+
+Windows-specific:
+  - Wrap entire app in ExcludeSemantics(excluding: true) on Windows only
+    (accessibility workaround).
+
+================================================================================
+5. HOME SCREEN (MAIN WORKFLOW)
+================================================================================
+
+5.1 Responsiveness
+------------------
+  - Wide layout when viewport width > 900 px:
+      Left column: 40% width — upload, edit button, settings, conversion controls
+      Vertical divider
+      Right column: expanded — output / 3D preview
+  - Narrow layout when width ≤ 900 px:
+      Single vertical scroll: upload → edit → settings → conversion → divider → output
+  - Padding: 24 px; 16 px when width < 600 px
+
+5.2 App bar
+-----------
+  Title: "2D → 3D Converter"
+  Actions:
+    - Settings toggle (icon settings / settings_outlined),
+      tooltip "Conversion Settings (Ctrl+,)"
+      Icon filled when settings panel visible.
+
+5.3 HomeScreen state variables (defaults)
+-----------------------------------------
+  _appState:              idle
+  _selectedImagePath:     null (string — path or filename on web)
+  _selectedImageBytes:    null (raw file bytes)
+  _editedImageBytes:      null (PNG bytes after editor)
+  _conversionProgress:    0.0 (0..1)
+  _conversionStage:       '' (human-readable stage from service)
+  _outputModelPath:       null (display string, e.g. "output_model.stl")
+  _errorMessage:          null
+  _conversionResult:      null (ConversionResult)
+  _cancelled:             false (conversion cancel flag)
+  _showSettings:          false
+
+  Settings (persist only in session, not saved to disk in reference):
+    _depthScale:          5.0    ← SEE §19: NOT used by conversion pipeline
+    _smoothing:           0.5
+    _baseThickness:       2.0
+    _outputFormat:        'STL'  ('STL' | 'OBJ')
+    _modelWidth:          100.0 mm
+    _modelHeight:         100.0 mm
+    _modelDepth:          10.0 mm
+
+  Crosshair metadata from editor (for re-open editor):
+    _crosshairCenter, _crosshairLeftPx, _crosshairRightPx,
+    _crosshairTopPx, _crosshairBottomPx, _symmetricDimensions
+
+5.4 Image selection behavior
+----------------------------
+  On image selected (upload or Ctrl+O):
+    - Store path/name and bytes
+    - Reset: edited bytes null, conversion result, progress, error
+    - Reset model dimensions to 100×100 mm (crosshair cleared)
+    - Set state → imageSelected
+    - IMMEDIATELY push ImageEditingScreen (modal route)
+    - Await EditingResult or null
+
+  On editor return (Done):
+    - Store edited PNG bytes
+    - If result.widthMm / lengthMm present → set _modelWidth / _modelHeight
+    - Store crosshair fields for re-edit
+    - Stay in imageSelected
+
+  On editor return (Cancel / null):
+    - Keep prior edited bytes if any; still imageSelected
+
+  On Remove image:
+    - Clear all image and conversion state → idle
+
+5.5 Conversion behavior
+-----------------------
+  Preconditions: _selectedImagePath != null
+
+  On Convert (button or Ctrl+Enter):
+    - state → converting
+    - progress 0, stage "Initializing…"
+    - _cancelled = false
+    - Clear prior result and error
+
+  Build ConversionParams from current settings (see §13).
+
+  Cache lookup (if image bytes available):
+    - Key: image hash + modelDepth + smoothing + baseThickness + modelWidth +
+      modelHeight (NOT outputFormat, NOT depthScale)
+    - Hit → state completed immediately, skip service call
+
+  Call ConversionService.convert:
+    - imagePath: null on web; else _selectedImagePath
+    - imageBytes: _editedImageBytes ?? _selectedImageBytes
+    - onProgress: update _conversionProgress and _conversionStage
+    - isCancelled: () => _cancelled || widget disposed
+
+  Outcomes:
+    - result non-null → cache put, state completed,
+      _outputModelPath = "output_model.{format lowercased}"
+    - result null (cancelled) → state imageSelected
+    - ConversionException → state error, snackbar "Conversion failed: {msg}"
+    - Other exception → state error, snackbar "Unexpected error: {e}"
+
+  Cancel (button or Escape while converting):
+    - _cancelled = true
+    - state → imageSelected (if image still selected) else idle
+    - Clear progress
+
+5.6 Save model behavior
+-----------------------
+  Preconditions: state completed, _conversionResult != null
+
+  Run MeshExportService.validate(result):
+    - If warnings non-empty → modal "Validation Warnings" listing each warning,
+      triangle count, vertex count; buttons Cancel / Save Anyway
+
+  Call MeshExportService.saveModel(result):
+    - Success snackbar: "Model saved to {path}"
+    - Failure snackbar: "Failed to save model: {e}"
+
+================================================================================
+6. IMAGE EDITING SCREEN
+================================================================================
+
+Route: pushed modally from HomeScreen on every new image pick; also via Edit Image.
+
+App bar title: "Edit Image"
+Actions: Undo, Redo, Cancel, Save As, Done
+
+6.1 Tools (EditTool enum)
+-------------------------
+  erase           Default. Paint white (255,255,255) — removes shape material.
+  add             Paint black (0,0,0) — adds shape material.
+  fill            Tap: flood fill black inside closed region (see algorithm).
+  clear           Tap: flood fill white inside region (erase interior).
+  externalDelete  Drag closed polygon; erase all pixels OUTSIDE polygon.
+  stamp           Copy/paste rectangular region (two phases).
+  dimensions      Crosshair for physical width/length calibration.
+
+  Additional action (not a persistent tool):
+  sharpen         Button + keyboard 8. One-shot Otsu cleanup (see §6.11).
+
+6.2 Brush defaults
+------------------
+  brushSize: 15.0 px diameter (stored as diameter; radius = brushSize/2)
+  Range: 5–60 (sliders and [ ] keys clamp to this)
+  Cursor: circle or square outline following mouse (hidden system cursor)
+  squareCursor toggle available in controller; screen uses circle by default
+
+6.3 Line mode vs freehand (Erase and Add only)
+----------------------------------------------
+  Toggle button label: "Freehand" ↔ "Line"
+  Toggle tooltip (Freehand): "Freehand mode — draw freely with the brush"
+  Toggle tooltip (Line): "Continuous line mode — click to draw connected line segments"
+
+  When Freehand (_lineMode false):
+    - Drag: pushUndo once on pan start, paint segments in real time (16ms debounce),
+      full refresh on pan end.
+    - Single tap (tap up): pushUndo, paint one dot, refresh.
+
+  When Line (_lineMode true) — two interaction patterns coexist:
+    A) DRAG one segment:
+       - Pan start sets _lineStart and first stroke point.
+       - Pan update shows preview polyline [_lineStart, current].
+       - Pan end calls _applyStroke() (full undo snapshot, disk brush along segment).
+    B) CLICK polyline (continuous line drawing):
+       - First tap up sets _isDrawingContinuousLine=true, stores first vertex.
+       - Each subsequent tap up adds vertex and immediately paints that segment via
+         _applyStrokeContinuous() (pushUndo per segment; uses integer ceil radius,
+         slightly different from freehand's float radius).
+       - Right-click during continuous line: if >1 vertex, pop last vertex,
+         call undo() to revert last painted segment; if no vertices left, exit
+         continuous mode.
+    - Toggling Line off or switching tools calls _stopContinuousLineDrawing().
+    - Pan/drag is blocked while _isDrawingContinuousLine during pan start (clicks only).
+
+6.4 Freehand real-time painting
+-------------------------------
+  On pan start (erase/add, freehand, not continuous line):
+    - pushUndo() once
+    - paint segment from point to itself (single dot)
+    - set _lastAppliedPoint
+    - schedule debounced display refresh (16 ms, reschedule on each move)
+
+  On pan update:
+    - paint segment from _lastAppliedPoint to new point (disk brush, see §6.5)
+    - update _lastAppliedPoint
+    - debounced refresh (do NOT full setState on every move for cursor — use
+      ValueNotifier for hover position only)
+
+  On pan end:
+    - clear _lastAppliedPoint and stroke points
+    - full _refreshDisplay()
+
+  Brush segment algorithm (_paintSegment):
+    color = black if add else white
+    radius = brushSize / 2, radiusSq = radius², ri = ceil(radius)
+    Interpolate from→to with steps = ceil(|dx|+|dy|) clamped 1..10000
+    For each step t in 0..steps:
+      floating center (fCx, fCy)
+      For each pixel in square around (round(fCx), round(fCy)) within radius:
+        if in bounds and distance from pixel center to (fCx,fCy) <= radius:
+          setPixel(x,y,color)
+
+6.5 Undo / redo
+---------------
+  Max history: 30 snapshots
+  Snapshot format: PNG-encoded full image bytes
+  pushUndo: encode current image, append; trim oldest if >30; clear redo stack
+  undo: push current to redo; pop undo decode PNG restore
+  redo: symmetric
+
+6.6 Flood fill (Fill tool)
+--------------------------
+  Trigger: tap up on canvas (image coordinates)
+
+  If seed pixel already black (0,0,0): abort (incorrectly may pop undo if stack
+  non-empty in reference — edge case)
+
+  tolerance = 40 per RGB channel vs seed color
+  Region = 4-connected BFS from seed matching tolerance
+  If region touches any image border pixel → reject with snackbar:
+    "Fill only works inside an area enclosed by black lines."
+  Else: pushUndo, set all region pixels to black, refresh display
+
+6.7 Flood clear (Clear tool)
+----------------------------
+  Trigger: tap up
+  pushUndo first
+  Seed white threshold: already white if R,G,B all >= 250 → pop undo, return
+  tolerance = 40
+  Scanline flood fill stack algorithm; set matched pixels to white
+  refresh display
+
+6.8 External delete
+-------------------
+  Collect stroke points while dragging
+  On pan end: if < 3 points, clear and return
+  pushUndo
+  For every pixel (x,y): if point NOT inside polygon → set white
+  Polygon inside test: ray casting (_isPointInPolygon)
+  refresh display
+
+6.9 Stamp (Copy) tool — two phases
+----------------------------------
+  Phase selecting:
+    UI hint: "Drag to select an area to copy"
+    Drag rectangle in image coords
+    On release: crop if width,height >= 2 else reset
+    Crop via axis-aligned rect clamped to image bounds
+    Store stampImage, stampPreviewBytes (PNG), move to placing phase
+    Initial stamp position = image center
+
+  Phase placing:
+    UI: rotation slider -180..180, buttons Paste, Reselect, Done
+    Drag moves stamp center
+    Paste: pushUndo, composite stamp pixels onto image with rotation:
+      θ = stampRotation degrees
+      for each stamp pixel (sx,sy):
+        rx = sx - halfW, ry = sy - halfH
+        dx = round(cos(θ)*rx - sin(θ)*ry + cx)
+        dy = round(sin(θ)*rx + cos(θ)*ry + cy)
+        if in bounds: copy pixel
+    Stay in placing phase (multiple pastes allowed)
+    Reselect → reset stamp state
+    Done → switch to Erase tool (does not exit editor)
+  Leaving stamp tool → reset stamp state
+
+6.10 Dimensions / crosshair tool
+--------------------------------
+  Initial hint: "Tap to place crosshair"
+  First tap places center at image coordinate
+  After placed: show "W: {widthPx} px, L: {lengthPx} px"
+    where widthPx = leftPx+rightPx, lengthPx = topPx+bottomPx
+
+  Text fields: Width (mm), Length (mm) — default 100.0 each
+  Clear button resets crosshair
+
+  Symmetric mode (default true):
+    Dragging one horizontal arm mirrors opposite
+    Dragging one vertical arm mirrors opposite
+    Toggle: Symmetric ↔ Independent
+
+  Draggable targets (~20 screen pixels / zoom touch radius):
+    center, top/bottom/left/right arrow shafts and tips
+  Dragging center moves entire crosshair
+  Dragging arrow adjusts arm length (min 10 px per arm)
+  On arrow drag end: recalc mm from other axis scale
+
+  recalcDimensionFromScale:
+    If width arrow dragged:
+      mmPerPx = lengthMm / crosshairLengthPx
+      widthMm = crosshairWidthPx * mmPerPx
+    If length arrow dragged:
+      mmPerPx = widthMm / crosshairWidthPx
+      lengthMm = crosshairLengthPx * mmPerPx
+
+  Manual mm text edit (onDimensionTextChanged):
+    If width edited: scale leftPx and rightPx by ratio to match new widthMm
+    If length edited: scale topPx and bottomPx similarly
+
+  Visual: blue = horizontal (width), green = vertical (length)
+
+6.11 Sharpen cleanup (one-shot)
+-------------------------------
+  Resets: continuous line, stroke, stamp state
+  pushUndo
+  Steps:
+    1. Grayscale each pixel: (R*299 + G*587 + B*114) / 1000
+    2. Sharpen kernel [north,south,east,west neighbors]:
+       sharpened = clamp(5*center - N - S - E - W, 0, 255)
+    3. Otsu threshold on sharpened histogram → binary mask (dark = shape)
+    4. dustLimit = max(4, round(width*height/20000))
+       holeLimit = dustLimit
+    5. Remove small connected TRUE regions (size ≤ dustLimit) → FALSE (dust)
+    6. Fill small connected FALSE regions (size ≤ holeLimit, skip border) → TRUE
+    7. Write mask to image: TRUE→black, FALSE→white
+  Snackbar: "Sharpened image." or "Sharpened image — removed N dust region(s)
+    and filled N small gap(s)."
+
+6.12 Zoom and pan (editor canvas)
+---------------------------------
+  Zoom range: 1.0 to 10.0, step 0.25 for toolbar buttons
+  Scroll wheel: zoom at cursor (_zoomAt)
+  Ctrl+0: reset zoom 1, pan 0
+  Ctrl+= / Ctrl+-: zoom in/out at canvas center
+  Toolbar shows "{percent}%"
+  Right-click drag OR dimensions-tool miss: pan
+  pan clamp: image cannot pan completely off viewport
+  Transform: Matrix4 translation * uniform scale on canvas stack
+
+  Coordinate mapping localScreen → image:
+    Apply inverse of transform matrix
+    Subtract image letterbox offset within canvas
+    Scale by image.width/displayWidth, image.height/displayHeight
+
+6.13 Done / Cancel / Save As
+----------------------------
+  Done:
+    Encode PNG of edited image
+    If crosshair placed and arms > 0:
+      widthMm *= imageWidth / crosshairWidthPx
+      lengthMm *= imageHeight / crosshairLengthPx
+    Return EditingResult (see §13)
+  Cancel: pop null
+  Save As: PNG save dialog "Save edited image", default edited_image.png
+
+6.14 Display refresh during edit
+--------------------------------
+  _refreshDisplay: cancel debounce timer; setState with PNG encode of full image
+  _refreshDisplayInteractive: debounce 16ms (reschedule on each call); then same
+  Canvas widget: Image.memory with gaplessPlayback, filterQuality medium,
+    key ValueKey('editingCanvasImage')
+  Hover cursor: ValueNotifier<Offset?> — updates without full widget rebuild;
+    ListenableBuilder wraps cursor CustomPaint only
+
+6.15 Live stroke preview (CustomPaint)
+--------------------------------------
+  Shown when _strokePoints non-empty:
+    externalDelete: dark red #8B0000, closePath true
+    add: black; erase: white
+    line continuous mode: draws polyline
+  Brush cursor painter: shows tool-colored ring at hover position mapped through
+    transform; brush diameter scaled to display
+
+================================================================================
+7. IMAGE UPLOAD SECTION
+================================================================================
+
+Card title: "Input Image"
+
+Allowed extensions: png, jpg, jpeg, bmp, tiff, tif
+Max file size: 50 MB (52_428_800 bytes)
+Picker dialog title: "Select a 2D image"
+withData: true (bytes always loaded into memory)
+
+Empty state (220px tall click target):
+  Primary text: "Click to upload an image"
+  Secondary: "Supports PNG, JPG, BMP, TIFF  •  Max 50 MB  •  Ctrl+O"
+
+Selected state:
+  Preview max height 300px (memory bytes preferred, else file path on desktop)
+  Filename truncated with ellipsis
+  Buttons: Change, Remove (error color)
+
+Validation errors (snackbar):
+  - Failed to pick file: {error}
+  - Could not read the selected file.
+  - Unsupported file type ".{ext}". Please select a PNG, JPG, BMP, or TIFF image.
+  - File is too large ({sizeMB} MB). Maximum allowed size is 50 MB.
+  - Could not read the selected file path.
+  - The selected file does not exist.
+  - The selected file is empty.
+  Preview error placeholder: "Unable to load image"
+
+After pick: if !context.mounted return before handling (async safety)
+
+================================================================================
+8. CONVERSION SETTINGS (SettingsPanel)
+================================================================================
+
+Card title: "Conversion Settings"
+
+Sliders:
+  Depth Scale
+    Label: "Depth Scale"
+    Description: "Controls how pronounced the 3D effect is"
+    Range: 1.0 – 20.0, 19 divisions
+    Display: "{value} mm" one decimal
+    ⚠ NOT consumed by ConversionService — see §19
+
+  Smoothing
+    Description: "Reduces noise in the generated surface"
+    Range: 0.0 – 1.0, 10 divisions
+    Display: "{percent}%"
+
+  Base Thickness
+    Description: "Minimum thickness for 3D printing stability"
+    Range: 0.5 – 10.0 mm, 19 divisions
+    Display: "{value} mm"
+
+3D Model Dimensions section:
+  Help: "Width = left to right, Height = up to down, Depth = 3D thickness"
+  Fields:
+    Width (↔):  1–500 mm
+    Height (↕): 1–500 mm
+    Depth (⇗):  0.5–100 mm
+  Invalid: "Invalid"; out of range: "{min}–{max}"
+  Summary chip: "W {w} × H {h} × D {d} mm"
+
+  Presets (ActionChip):
+    Keychain:  30 × 30 × 5 mm
+    Coaster:   80 × 80 × 3 mm
+    Wall Art:  150 × 150 × 8 mm
+    Figurine:  50 × 50 × 20 mm
+  Active preset: check avatar when all three within 0.1 mm
+
+Output Format:
+  Segmented: STL | OBJ (with file icon)
+  Description: "File format for the exported 3D model"
+
+Panel visibility: toggled by settings icon or Ctrl+,
+  AnimatedSize 300ms easeInOut
+
+================================================================================
+9. CONVERSION PIPELINE (ConversionService)
+================================================================================
+
+9.1 Constants
+-------------
+  maxProcessingDimension = 512
+
+9.2 Public API
+--------------
+  convert({imagePath?, imageBytes?, params, onProgress, isCancelled})
+    → ConversionResult?  (null = cancelled)
+
+9.3 Progress stages (exact strings)
+------------------------------------
+  0.00  "Reading file…"
+  0.05  "File loaded"
+  0.10  "Processing image…"
+  (background isolate — no intermediate callbacks)
+  0.90  "Finalizing…"
+  1.00  "Complete"
+  Plus 30ms delay before 100%
+
+9.4 Stage 1 — Read bytes (main thread)
+--------------------------------------
+  Prefer imageBytes if provided
+  Web without bytes → ConversionException
+  File missing → ConversionException
+  Empty file → ConversionException
+  FileSystemException → ConversionException with message
+  Cancel check → return null
+
+9.5 Background isolate payload
+------------------------------
+  Fields: imageBytes, imagePath (fallback name), modelDepth, smoothing,
+          baseThickness
+  NOT passed: modelWidth, modelHeight, depthScale, outputFormat
+
+9.6 Decode (_decodeImage)
+-------------------------
+  Extension from path (lowercase):
+    png → decodePng
+    jpg/jpeg → decodeJpg
+    bmp → decodeBmp
+    tiff/tif → decodeTiff
+    else → generic decodeImage
+  Failure → ConversionException
+
+9.7 Preprocess (_preprocess)
+----------------------------
+  if max(w,h) <= 512: unchanged
+  else:
+    scale = 512 / max(w,h)
+    newW = round(w * scale) clamped [1,512]
+    newH = round(h * scale) clamped [1,512]
+    resize linear interpolation
+
+9.8 Grayscale (_toGrayscale)
+----------------------------
+  BT.601 on 8-bit channels:
+    L = (0.299/255)*R + (0.587/255)*G + (0.114/255)*B
+  clamp L to [0,1]
+  Output Float64Array length w*h row-major
+
+9.9 Smoothing (_applySmoothing)
+-------------------------------
+  if factor <= 0.01: return input unchanged
+  radius = round(factor * 8) clamped [1,8]
+  Build normalized 1D Gaussian kernel size (2*radius+1), sigma = radius/2
+  Separable horizontal then vertical convolution with edge clamp lookup tables
+
+9.10 Height map (_generateHeightMap)
+------------------------------------
+  For each pixel luminance L:
+    if L >= 0.95:
+      height = 0.0
+    else:
+      height = baseThickness + (1.0 - L) * modelDepth
+
+  Examples (baseThickness=2, modelDepth=10):
+    L=0.0 → 12.0 mm
+    L=0.5 → 7.0 mm
+    L=0.94 → 2.6 mm
+    L≥0.95 → 0.0 mm
+
+  Output: heightMap[y][x] in mm, dimensions = preprocessed w×h
+
+9.11 Cancellation
+-----------------
+  Polled after file read and after isolate completes only.
+  No mid-isolate cancellation in reference.
+
+9.12 Errors
+-----------
+  ConversionException(message) — user-facing string in HomeScreen snackbar
+
+================================================================================
+10. MESH GENERATION AND EXPORT (MeshExportService)
+================================================================================
+
+10.1 Scaling
+------------
+  sx = modelWidth / max(w-1, 1)
+  sy = modelHeight / max(h-1, 1)
+  maxZ = max heightMap value
+  sz = maxZ > 0 ? modelDepth / maxZ : 1.0
+
+  Top vertex: vt(x,y) = [x*sx, y*sy, heightMap[y][x]*sz]
+  Bottom vertex: vb(x,y) = [x*sx, y*sy, 0]
+
+10.2 Solid cell
+---------------
+  Cell (cx,cy) for cx in 0..w-2, cy in 0..h-2:
+  solid iff all four corners height > 0
+
+10.3 Per solid cell triangles (same rules as preview except threshold)
+----------------------------------------------------------------------
+  Top: (t00,t10,t11), (t00,t11,t01) with computed normals
+  Bottom at z=0: reversed winding, normal (0,0,-1)
+  Walls where neighbor cell not solid: left, right, front (y-1), back (y+1)
+  Each wall = 2 triangles
+
+10.4 Normal computation
+-----------------------
+  cross(v2-v1, v3-v1) normalized; zero length → [0,0,0]
+
+10.5 Binary STL (generateStl)
+-----------------------------
+  Header: 80 bytes ASCII "Generated by 2D-to-3D Converter" zero-padded
+  uint32 LE triangle count
+  Per triangle 50 bytes:
+    normal 3× float32 LE
+    v1,v2,v3 each 3× float32 LE
+    uint16 attribute = 0
+
+10.6 OBJ (generateObj)
+----------------------
+  Comment header with dimensions and triangle count
+  For each triangle: 3 lines "v x y z" (4 decimal places) — NO vertex sharing
+  For each triangle i: face "f {3i+1} {3i+2} {3i+3}" (1-based)
+
+10.7 Validation (validate)
+--------------------------
+  Empty mesh → warning "No geometry was generated — the image may be entirely empty."
+  Unique vertex count via string key "x,y,z"
+  minZ = minimum heightMap value where z > 0 (else 0 if all zero)
+  maxZ = maximum heightMap value
+  Watertight: count directed edges per triangle; boundaryEdges = count of edge
+    multiplicities != 1; isWatertight = boundaryEdges==0 && triangles non-empty
+  Warnings (exact strings):
+    - "Mesh may not be fully watertight ({N} non-manifold edges)."
+    - "Minimum thickness ({minZ to 2 decimals} mm) is very thin for 3D printing."
+      when minZ < 0.5 && minZ > 0
+    - "Maximum height ({maxZ to 1 decimal} mm) is unusually large." when maxZ > 200
+
+10.8 Save (saveModel)
+---------------------
+  Dialog title: "Save 3D Model"
+  Default filename: model.{stl|obj}
+  Web: saveFile with bytes (STL binary or OBJ utf8)
+  Desktop: saveFile → append extension if missing → write file
+  Returns saved path or null if cancelled
+  Web return: 'model.{ext}' even without filesystem path
+
+================================================================================
+11. CONVERSION RESULT CACHE (ConversionCache)
+================================================================================
+
+maxSize: 5 entries (default)
+Structure: LinkedHashMap ordered LRU
+
+Key fields (equality):
+  imageHash (int)
+  modelDepth, smoothing, baseThickness, modelWidth, modelHeight
+
+NOT in key: outputFormat, depthScale, sourceImagePath
+
+Image hash (computeImageHash):
+  hash = 0x811c9dc5
+  if len <= 4096: FNV-1a every byte
+  else: sample ~1024 bytes step = len/1024
+  hash ^= len; mask & 0x7FFFFFFF
+
+get: on hit remove+reinsert (MRU bump)
+put: evict oldest (keys.first) while length >= maxSize
+clear: wipe all
+
+================================================================================
+12. 3D PREVIEW (ThreeDPreview)
+================================================================================
+
+Input: ConversionResult
+
+Mesh build (preview only):
+  Subsample height map to max 150×150 grid (stepX, stepY from full dimensions)
+  Same solid/wall logic as export BUT solid threshold height > 0.01 (not > 0)
+  Center mesh: subtract (modelWidth/2, modelHeight/2, modelDepth/2)
+
+Rendering:
+  CustomPainter, triangle list, painter's algorithm sorted by depth
+  Blinn-Phong: ambient 0.18, specular power 32, strength 0.35
+  Back-face culling
+  Gradient background:
+    dark: #1A1A2E → #16213E
+    light: #F0F2F5 → #DADFE6
+  Surface tint: theme primary color
+
+Default view: rotX=-0.55, rotZ=0.65, zoom=1, pan=0
+
+Controls:
+  Drag: orbit (update rotZ, rotX clamped ±π×0.49)
+  Shift+drag: pan
+  Scroll: zoom *= (1 - dy*0.0015), clamp zoom [0.15, 6.0]
+  Double-click: reset view
+
+Overlay hints:
+  "Drag: orbit  ·  Shift+Drag: pan"
+  "Scroll: zoom  ·  Double-click: reset"
+Axis gizmo 56×56 bottom-right: X red, Y green, Z blue
+
+OutputSection states:
+  Empty (280px): "No 3D model yet" / "Upload an image and convert to see the result"
+  Converting (280px): spinner + "Generating 3D model..."
+  Complete (420px preview): ThreeDPreview + filename + format line + Save button
+
+================================================================================
+13. DATA MODELS (COMPLETE)
+================================================================================
+
+ConversionParams {
+  depthScale: double = 5.0      // stored, NOT used in pipeline
+  smoothing: double = 0.5
+  baseThickness: double = 2.0
+  outputFormat: string = 'STL'
+  modelWidth: double = 100.0
+  modelHeight: double = 100.0
+  modelDepth: double = 10.0
+}
+
+ConversionResult {
+  heightMap: double[][],  // [y][x] mm
+  width: int,
+  height: int,
+  params: ConversionParams,
+  sourceImagePath: string
+}
+
+EditingResult {
+  imageBytes: Uint8Array (PNG)
+  widthMm: double | null
+  lengthMm: double | null
+  crosshairCenter: {x,y} | null
+  crosshairLeftPx, crosshairRightPx, crosshairTopPx, crosshairBottomPx: double | null
+  symmetricDimensions: bool | null
+}
+
+MeshValidation {
+  isWatertight: bool
+  triangleCount: int
+  vertexCount: int
+  minThickness: double
+  maxHeight: double
+  warnings: string[]
+}
+
+AppState enum: idle, imageSelected, editing (unused in reference), converting,
+  completed, error
+
+EditTool enum: erase, add, externalDelete, fill, clear, stamp, dimensions
+
+================================================================================
+14. STATE MACHINES
+================================================================================
+
+14.1 Home AppState (see §5)
+---------------------------
+
+14.2 Image editor stamp phases
+------------------------------
+  selecting → (valid crop) → placing
+  placing → Reselect → selecting
+  placing → Done → tool = erase (stay in editor)
+
+14.3 Conversion job
+-------------------
+  idle → running → completed | cancelled | error
+  Cancel flag polled; running isolate not interrupted
+
+================================================================================
+15. KEYBOARD SHORTCUTS (COMPLETE)
+================================================================================
+
+HOME:
+  Ctrl+O          Open image
+  Ctrl+E          Edit image (if image selected)
+  Ctrl+Enter      Convert (if image, not converting)
+  Ctrl+S          Save model (if conversion complete)
+  Escape          Cancel conversion (if converting)
+  Ctrl+,          Toggle settings panel
+
+IMAGE EDITOR:
+  Ctrl+Z          Undo
+  Ctrl+Y          Redo
+  Ctrl+Shift+Z    Redo
+  Ctrl+S          Save As
+  Enter           Done
+  Escape          Cancel
+  1               Erase tool
+  2               Add
+  3               Fill
+  4               Clear
+  5               External delete
+  6               Stamp (Copy)
+  7               Dimensions
+  8               Sharpen cleanup
+  [               Brush size -3 (min 5)
+  ]               Brush size +3 (max 60)
+  Ctrl+0          Reset zoom
+  Ctrl+=          Zoom in
+  Ctrl+-          Zoom out
+
+================================================================================
+16. USER-VISIBLE STRINGS (COMPLETE CATALOG)
+================================================================================
+
+6.16 Image editor toolbar (labels and tooltips)
+-----------------------------------------------
+  Erase       — "Remove parts that are not part of the shape"
+  Add         — "Add to the shape by painting"
+  Fill        — "Click inside a closed shape to fill it"
+  Clear       — "Click inside a closed region to erase its contents"
+  Ext. Delete — "Draw a closed line — everything outside is erased"
+  Copy        — "Select an area to copy and place elsewhere"
+  Dimensions  — "Draw lines to define the width and length of the object"
+  Sharpen     — "Sharpen lines and remove small dust specks"
+  Symmetric   — "Arrows are symmetric — click to allow independent lengths"
+  Independent — "Arrows can be different lengths — click to make them symmetric"
+  Stamp selecting hint: "Drag to select an area to copy"
+  Stamp placing: rotation slider -180..180, buttons Paste, Reselect, Done
+  Dimensions hint (no crosshair): "Tap to place crosshair"
+  Dimensions readout: "W: {widthPx} px, L: {lengthPx} px"
+  Dimensions fields: "Width (mm)", "Length (mm)", button "Clear"
+  Brush slider: 5–60 px (hidden for ext delete, fill, clear, stamp, dimensions)
+  Zoom tooltips: "Zoom out", "Zoom in", "Reset zoom"
+
+Home / conversion strings:
+  Card "Conversion"; button "Convert to 3D" / "Retry Conversion" (error state)
+  Disabled hint: "Upload an image first to start conversion"
+  Progress fallback title when stage empty: "Converting..."
+  Edit Image button; semantics "Edit image before conversion"
+
+See sections §5–§12 for exhaustive UI copy including:
+  - All card titles, button labels, tooltips, snackbars, dialog titles
+  - Progress fallback labels in ConversionControls when stageLabel empty:
+      <20%: Analyzing image...
+      <40%: Generating depth map...
+      <60%: Creating mesh geometry...
+      <80%: Optimizing 3D model...
+      <95%: Finalizing export...
+      else: Almost done...
+  - Validation dialog strings
+  - Semantics labels for screen readers on convert/upload buttons
+
+App/package metadata (reference):
+  pubspec version: 0.1.0
+  SDK: Dart ^3.10.3
+  README in reference is placeholder only — this document supersedes it.
+
+================================================================================
+17. PLATFORM DIFFERENCES
+================================================================================
+
+WEB:
+  - Cannot read image from path alone; must have bytes (initialBytes or picker)
+  - Save dialogs use browser download via file_picker bytes API
+  - No Platform.isWindows semantics exclusion (web only)
+  - HomeScreen passes imagePath=null to conversion on web
+
+DESKTOP (Windows/macOS/Linux):
+  - File path + bytes available from picker
+  - Native save/open dialogs
+  - Windows: ExcludeSemantics on app root; Save As image may skip snackbar
+
+================================================================================
+18. PERFORMANCE AND THREADING
+================================================================================
+
+Conversion CPU work MUST run off UI thread (reference: Dart isolate via compute).
+Image editing paints synchronously on UI thread; debounce PNG re-encode at 16ms
+during freehand strokes.
+
+Image processing cap: 512 px max dimension before height map (memory/CPU bound).
+
+3D preview subsamples to 150×150 for rendering performance.
+
+Conversion cache avoids repeat PNG→height map work for identical inputs.
+
+Hover/cursor updates must NOT rebuild entire editor tree (use observable
+pattern equivalent to ValueNotifier + localized builder).
+
+================================================================================
+19. KNOWN DISCREPANCIES / FAITHFUL PORT NOTES
+================================================================================
+
+1. depthScale vs modelDepth (IMPORTANT):
+   Settings UI exposes "Depth Scale" slider (1–20 mm) stored in ConversionParams
+   .depthScale and HomeScreen._depthScale. The conversion pipeline NEVER reads
+   depthScale. Relief amplitude is controlled ONLY by:
+     - ConversionParams.modelDepth (height map formula)
+     - ConversionParams.baseThickness
+   Physical Z scaling in mesh also uses modelDepth (via sz = modelDepth/maxZ).
+   For a faithful behavioral clone of the CURRENT app, wire "Depth Scale" slider
+   to modelDepth OR ignore depthScale entirely. For a CORRECTED app, merge the
+   two controls into one "Relief Depth" tied to modelDepth.
+
+2. AppState.editing is defined but never assigned; editing uses a modal route.
+
+3. Mesh export solid threshold: height > 0
+   3D preview solid threshold: height > 0.01
+   → slight visual difference at very thin regions.
+
+4. ImageEditingController duplicates some logic in ImageEditingScreen; stamp,
+   clear, sharpen exist only in screen in reference. Port should implement all
+   tools in one module.
+
+5. image_editing_screen.dart.bak is obsolete backup — ignore.
+
+6. Flood fill if already black calls _undoStack.removeLast() without prior
+   pushUndo — harmless if stack empty.
+
+================================================================================
+20. SUGGESTED SQLITE SCHEMA (FOR TAURI + TYPESCRIPT REWRITE)
+================================================================================
+
+The reference Flutter app is stateless (no DB). For a Tauri rewrite, optional
+persistence:
+
+  projects (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    created_at TEXT,
+    updated_at TEXT
+  )
+
+  source_images (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER REFERENCES projects(id),
+    original_path TEXT,
+    original_bytes BLOB,
+    edited_bytes BLOB,
+    width_px INTEGER,
+    height_px INTEGER
+  )
+
+  editor_state (
+    image_id INTEGER PRIMARY KEY REFERENCES source_images(id),
+    crosshair_json TEXT,
+    width_mm REAL,
+    length_mm REAL
+  )
+
+  conversion_settings (
+    project_id INTEGER PRIMARY KEY REFERENCES projects(id),
+    smoothing REAL,
+    base_thickness REAL,
+    model_width_mm REAL,
+    model_height_mm REAL,
+    model_depth_mm REAL,
+    output_format TEXT
+  )
+
+  conversion_cache (
+    cache_key TEXT PRIMARY KEY,
+    image_hash INTEGER,
+    params_json TEXT,
+    height_map_blob BLOB,
+    width INTEGER,
+    height INTEGER,
+    created_at TEXT
+  )
+
+  conversion_runs (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER,
+    started_at TEXT,
+    completed_at TEXT,
+    status TEXT,
+    error_message TEXT
+  )
+
+  app_preferences (
+    key TEXT PRIMARY KEY,
+    value TEXT
+  )
+
+================================================================================
+21. REFERENCE FILE INVENTORY (Flutter implementation)
+================================================================================
+
+lib/main.dart                          App entry, theme
+lib/screens/home_screen.dart           Main UI orchestrator (~680 lines)
+lib/screens/image_editing_screen.dart  Image editor (~2490 lines)
+lib/controllers/image_editing_controller.dart  Partial edit logic
+lib/services/conversion_service.dart   2D→height map pipeline
+lib/services/mesh_export_service.dart  Mesh + STL/OBJ + save
+lib/services/conversion_cache.dart     LRU cache
+lib/widgets/image_upload_section.dart
+lib/widgets/settings_panel.dart
+lib/widgets/conversion_controls.dart
+lib/widgets/output_section.dart
+lib/widgets/three_d_preview.dart       Software 3D renderer (~530 lines)
+
+================================================================================
+END OF CLEANROOM SPECIFICATION
+================================================================================

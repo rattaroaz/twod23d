@@ -1,0 +1,62 @@
+.upload-section .upload-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  width: 100%;
+  border: 2px dashed var(--outline);
+  border-radius: 12px;
+  background: var(--surface-container-low);
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s;
+}
+
+.upload-empty:hover {
+  border-color: var(--primary);
+  background: var(--surface-container);
+}
+
+.upload-primary {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+
+.upload-secondary {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+  margin-top: 8px;
+}
+
+.upload-preview {
+  max-height: 300px;
+  max-width: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+}
+
+.upload-filename {
+  margin: 12px 0 8px;
+  font-size: 14px;
+  color: var(--on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.upload-error {
+  height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--error);
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}

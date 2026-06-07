@@ -1,0 +1,42 @@
+.conversion-controls .edit-btn {
+  width: 100%;
+  margin-bottom: 12px;
+}
+
+.convert-btn {
+  width: 100%;
+  padding: 14px;
+  font-size: 16px;
+}
+
+.converting-state {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.progress-bar {
+  height: 8px;
+  background: var(--surface-container-high);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--primary);
+  transition: width 0.3s ease;
+}
+
+.progress-stage {
+  font-size: 14px;
+  color: var(--on-surface-variant);
+  text-align: center;
+}
+
+.hint {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+  margin-top: 8px;
+  text-align: center;
+}
